@@ -1,0 +1,56 @@
+name: Verify
+on:
+  push:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: ledgercore_test
+          POSTGRES_USER: ledgercore
+          POSTGRES_PASSWORD: ledgercore
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ledgercore -d ledgercore_test"
+          --health-interval 2s --health-timeout 3s --health-retries 15
+    env:
+      ASPNETCORE_ENVIRONMENT: Development
+      Demo__Enabled: 'true'
+      ConnectionStrings__Ledger: Host=localhost;Database=ledgercore_test;Username=ledgercore;Password=ledgercore
+      PGPASSWORD: ledgercore
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: cp -r web/dist src/LedgerCore.Api/wwwroot
+      - run: dotnet build src/LedgerCore.Api -c Release
+      - name: Start API
+        run: |
+          dotnet src/LedgerCore.Api/bin/Release/net10.0/LedgerCore.Api.dll --contentRoot "$PWD/src/LedgerCore.Api" --urls http://127.0.0.1:5080 > "$RUNNER_TEMP/ledgercore.log" 2>&1 &
+          curl --fail --silent --retry 25 --retry-connrefused --retry-delay 1 http://127.0.0.1:5080/health
+          curl --fail --silent http://127.0.0.1:5080/ | grep -q 'LedgerCore'
+      - run: node tests/integration.mjs
+      - run: node tests/load.mjs
+      - run: psql -h localhost -U ledgercore -d ledgercore_test -v ON_ERROR_STOP=1 -f tests/invariants.sql
+      - name: Upload API logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ledgercore-api-log
+          path: ${{ runner.temp }}/ledgercore.log

@@ -1,0 +1,85 @@
+name: Deploy to Azure
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ledgercore-production
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      ENVIRONMENT: ${{ vars.AZURE_CONTAINER_APPS_ENV }}
+      ACR: ${{ vars.AZURE_ACR_NAME }}
+      PULL_IDENTITY: ${{ vars.AZURE_ACR_PULL_IDENTITY_ID }}
+      APP: ${{ vars.AZURE_CONTAINER_APP_NAME }}
+      OIDC_AUTHORITY: ${{ vars.OIDC_AUTHORITY }}
+      OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
+      OIDC_CLIENT_ID: ${{ vars.OIDC_CLIENT_ID }}
+      OIDC_SCOPE: ${{ vars.OIDC_SCOPE }}
+      OIDC_REQUIRED_SCOPE: ${{ vars.OIDC_REQUIRED_SCOPE }}
+      OIDC_BOOTSTRAP_SUBJECT: ${{ vars.OIDC_BOOTSTRAP_SUBJECT }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Build image
+        run: |
+          set -euo pipefail
+          az extension add --name containerapp --upgrade --only-show-errors
+          az acr build --registry "$ACR" --image "ledgercore:$GITHUB_SHA" .
+          server=$(az acr show --name "$ACR" --query loginServer -o tsv)
+          digest=$(az acr repository show --name "$ACR" --image "ledgercore:$GITHUB_SHA" --query digest -o tsv)
+          location=$(az containerapp env show -g "$GROUP" -n "$ENVIRONMENT" --query location -o tsv)
+          [[ -n "$server" && -n "$digest" && -n "$location" ]]
+          printf 'REGISTRY=%s\nIMAGE=%s/ledgercore@%s\nLOCATION=%s\n' "$server" "$server" "$digest" "$location" >> "$GITHUB_ENV"
+      - name: Run database migration job
+        env:
+          LEDGER_CONNECTION: ${{ secrets.LEDGER_MIGRATION_CONNECTION }}
+        run: |
+          set -euo pipefail
+          job="$APP-migrate"
+          params=$(mktemp)
+          trap 'rm -f "$params"' EXIT
+          jq -n '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",contentVersion:"1.0.0.0",parameters:{connection:{value:env.LEDGER_CONNECTION}}}' > "$params"
+          az deployment group create -g "$GROUP" -f infra/migration.bicep --no-prompt --only-show-errors --output none \
+            --parameters "@$params" name="$job" environmentName="$ENVIRONMENT" registryServer="$REGISTRY" image="$IMAGE" location="$LOCATION" \
+              pullIdentityId="$PULL_IDENTITY" bootstrapSubject="$OIDC_BOOTSTRAP_SUBJECT"
+          execution=$(az containerapp job start -g "$GROUP" -n "$job" --query name -o tsv)
+          for attempt in {1..40}; do
+            status=$(az containerapp job execution show -g "$GROUP" -n "$job" --job-execution-name "$execution" --query properties.status -o tsv)
+            case "$status" in
+              Succeeded) exit 0 ;;
+              Failed|Stopped) exit 1 ;;
+            esac
+            sleep 10
+          done
+          exit 1
+      - name: Deploy app and verify readiness
+        env:
+          LEDGER_CONNECTION: ${{ secrets.LEDGER_RUNTIME_CONNECTION }}
+        run: |
+          set -euo pipefail
+          params=$(mktemp)
+          trap 'rm -f "$params"' EXIT
+          jq -n '{"$schema":"https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",contentVersion:"1.0.0.0",parameters:{connection:{value:env.LEDGER_CONNECTION}}}' > "$params"
+          url=$(az deployment group create -g "$GROUP" -f infra/app.bicep --no-prompt --only-show-errors \
+            --parameters "@$params" name="$APP" environmentName="$ENVIRONMENT" registryServer="$REGISTRY" image="$IMAGE" location="$LOCATION" \
+              pullIdentityId="$PULL_IDENTITY" oidcAuthority="$OIDC_AUTHORITY" \
+              oidcAudience="$OIDC_AUDIENCE" oidcClientId="$OIDC_CLIENT_ID" oidcScope="$OIDC_SCOPE" oidcRequiredScope="$OIDC_REQUIRED_SCOPE" \
+            --query properties.outputs.url.value -o tsv)
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 5 "$url/health"
+          printf '[LedgerCore](%s)\n' "$url" >> "$GITHUB_STEP_SUMMARY"

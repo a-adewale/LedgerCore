@@ -46,7 +46,19 @@ Development demo authentication accepts local demo identities and seeds balances
 | Database-backed scheduler | Each replica checks due payments every five seconds. A transaction rechecks state before posting. Concurrent schedulers cannot post the same payment twice. |
 | Correlated telemetry | ASP.NET Core request IDs, structured console logs, transaction and posting spans, and audit trace IDs correlate activity. Azure Container Apps can collect console logs through its environment. |
 
-The platform books internal transfers and already-settled external funds. Payment-rail connectivity, settlement verification with providers, FX, and regulatory controls for handling live funds require additional integrations and review.
+The USD ledger books internal transfers and already-settled external funds. Paystack checkout credits a separate NGN balance in kobo. USD transfers, cash-flow reports, and statement reconciliation continue to use USD. NGN funding has no FX or payout flow.
+
+## Fund in naira with Paystack
+
+For the local demo, put your Paystack test secret in the ignored project-root `.env` file and run `docker compose up --build -d`. A public key is optional because the browser uses Paystack's hosted checkout. Select a customer identity, click **Fund in naira**, and enter a receipt email and an NGN amount. Return to LedgerCore after checkout to verify the payment and see the new balance. Demo mode accepts test keys only.
+
+| Variable | Purpose |
+| --- | --- |
+| `PAYSTACK_SECRET_KEY` | Server-side Paystack secret key (`sk_test_` for the demo) |
+| `PAYSTACK_CALLBACK_URL` | Browser return URL, defaults to `http://localhost:5080/` in Compose |
+| `PAYSTACK_WEBHOOK_SECRET` | Optional Paystack signing secret (`whsec_`). With no signing secret configured, the server validates Paystack's legacy signature with the API secret |
+
+For a public HTTPS instance, set the callback to the LedgerCore app URL and use `/api/paystack/webhook` as the Paystack webhook path. Webhooks can complete verified deposits if the browser does not return. Localhost can verify the browser return but cannot receive Paystack webhooks. Outside Compose, configure `Paystack__SecretKey`, `Paystack__CallbackUrl`, and optionally `Paystack__WebhookSecret` as server environment variables. Use separate databases for test and live payments.
 
 ## Verification
 

@@ -54,6 +54,13 @@ var connection = config.GetConnectionString("Ledger") ?? (demo
     : throw new InvalidOperationException("Configure the Ledger database connection."));
 builder.Services.AddDbContext<LedgerDb>(options => options.UseNpgsql(connection));
 builder.Services.AddScoped<Ledger>();
+var paystack = new PaystackOptions(demo, config);
+builder.Services.AddSingleton(paystack);
+builder.Services.AddHttpClient<Paystack>(client =>
+{
+    client.BaseAddress = new Uri("https://api.paystack.co/");
+    client.Timeout = TimeSpan.FromSeconds(12);
+}).ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHostedService<Scheduler>();
 
 var app = builder.Build();
@@ -94,8 +101,14 @@ app.UseAuthorization();
 
 app.MapGet("/health", async (LedgerDb db, CancellationToken ct) =>
     await db.Database.CanConnectAsync(ct) ? Results.Ok(new { status = "ready" }) : Results.StatusCode(503));
-app.MapGet("/api/config", () => new { demo, authority, clientId, scope });
+app.MapGet("/api/config", () => new { demo, authority, clientId, scope, paystackEnabled = paystack.Enabled });
+app.MapPost("/api/paystack/webhook", async (Paystack checkout, HttpRequest request, CancellationToken ct) =>
+    await checkout.Webhook(request, ct) ? Results.Ok() : Results.Unauthorized());
 var api = app.MapGroup("/api").RequireAuthorization();
+api.MapPost("/paystack/checkouts", (Paystack checkout, ClaimsPrincipal user, CheckoutRequest body, CancellationToken ct) =>
+    checkout.Start(Subject(user), body, ct));
+api.MapPost("/paystack/checkouts/{id:guid}/verify", (Paystack checkout, ClaimsPrincipal user, Guid id, CancellationToken ct) =>
+    checkout.VerifyForMember(Subject(user), id, ct));
 api.MapGet("/me", async (ClaimsPrincipal user, Ledger ledger, CancellationToken ct) =>
 {
     var member = await ledger.Require(Subject(user), ct);
@@ -106,7 +119,7 @@ api.MapGet("/accounts", async (ClaimsPrincipal user, Ledger ledger, LedgerDb db,
 {
     var member = await ledger.Require(Subject(user), ct);
     return await db.Accounts.Where(a => a.OwnerId == member.Id).OrderBy(a => a.Name)
-        .Select(a => new { a.Id, a.Name, a.Balance }).ToListAsync(ct);
+        .Select(a => new { a.Id, a.Name, a.Balance, a.Currency }).ToListAsync(ct);
 });
 
 api.MapGet("/payments", async (ClaimsPrincipal user, Ledger ledger, LedgerDb db, string? state,
@@ -121,7 +134,7 @@ api.MapGet("/payments", async (ClaimsPrincipal user, Ledger ledger, LedgerDb db,
     if (end.HasValue) query = query.Where(p => p.CreatedAt < end.Value.ToUniversalTime());
     return await query.OrderByDescending(p => p.CreatedAt).ThenByDescending(p => p.Id)
         .Skip(Math.Clamp(page ?? 0, 0, 100_000) * 25).Take(25)
-        .Select(p => new PaymentView(p.Id, p.FromId, p.ToId, p.Amount, p.Memo, p.State, p.CreatedAt, p.DueAt, p.PostedAt))
+        .Select(p => new PaymentView(p.Id, p.FromId, p.ToId, p.Amount, p.Memo, p.State, p.CreatedAt, p.DueAt, p.PostedAt, p.SettlementReference, p.Currency))
         .ToListAsync(ct);
 });
 
@@ -130,7 +143,7 @@ api.MapGet("/report", async (ClaimsPrincipal user, Ledger ledger, LedgerDb db, C
     var member = await ledger.Require(Subject(user), ct);
     var owned = db.Accounts.Where(a => a.OwnerId == member.Id).Select(a => a.Id);
     var since = new DateTimeOffset(DateTime.UtcNow.Date.AddDays(-29), TimeSpan.Zero);
-    var totals = await db.Payments.Where(p => p.PostedAt >= since && (owned.Contains(p.FromId) || owned.Contains(p.ToId)))
+    var totals = await db.Payments.Where(p => p.Currency == "USD" && p.PostedAt >= since && (owned.Contains(p.FromId) || owned.Contains(p.ToId)))
         .GroupBy(p => p.PostedAt!.Value.Date)
         .Select(g => new { Day = g.Key,
             Incoming = g.Sum(p => owned.Contains(p.FromId) ? 0m : (decimal)p.Amount),
@@ -152,7 +165,7 @@ api.MapGet("/approvals", async (ClaimsPrincipal user, Ledger ledger, LedgerDb db
     var state = member.Role == Roles.Reviewer ? Status.Review : Status.Approval;
     return await db.Payments.Where(p => p.State == state && p.ActorId != member.Id && p.ReviewerId != member.Id)
         .OrderBy(p => p.CreatedAt).Take(100)
-        .Select(p => new PaymentView(p.Id, p.FromId, p.ToId, p.Amount, p.Memo, p.State, p.CreatedAt, p.DueAt, p.PostedAt, p.SettlementReference))
+        .Select(p => new PaymentView(p.Id, p.FromId, p.ToId, p.Amount, p.Memo, p.State, p.CreatedAt, p.DueAt, p.PostedAt, p.SettlementReference, p.Currency))
         .ToListAsync(ct);
 });
 api.MapPost("/approvals/{id:guid}", async (Guid id, Decision body, ClaimsPrincipal user, Ledger ledger, CancellationToken ct) =>
@@ -218,7 +231,7 @@ api.MapPost("/admin/reconciliation", (ReconcileRequest body, ClaimsPrincipal use
             body.Rows.Any(r => r is null || r.Amount is < 1 or > Ledger.Maximum || r.PaymentId == Guid.Empty) ||
             body.Rows.Select(r => r.PaymentId).Distinct().Count() != body.Rows.Length)
             throw new LedgerException(400, "Use a window of up to 31 days and at most 10,000 unique statement payment IDs.");
-        var posted = await db.Journals.Where(j => j.Payment!.PostedAt >= body.Start.ToUniversalTime() &&
+        var posted = await db.Journals.Where(j => j.Payment!.Currency == "USD" && j.Payment.PostedAt >= body.Start.ToUniversalTime() &&
                 j.Payment.PostedAt < body.End.ToUniversalTime())
             .ToDictionaryAsync(j => j.PaymentId, j => j.Amount, ct);
         var supplied = body.Rows.ToDictionary(r => r.PaymentId, r => r.Amount);
@@ -253,10 +266,10 @@ static string Subject(ClaimsPrincipal user) => user.FindFirstValue("sub")
     ?? throw new LedgerException(403, "The identity token has no subject.");
 
 public sealed record PaymentView(Guid Id, Guid FromId, Guid ToId, long Amount, string Memo, string State,
-    DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? PostedAt, string? SettlementReference = null)
+    DateTimeOffset CreatedAt, DateTimeOffset? DueAt, DateTimeOffset? PostedAt, string? SettlementReference = null, string Currency = "USD")
 {
     public static PaymentView From(Payment p) =>
-        new(p.Id, p.FromId, p.ToId, p.Amount, p.Memo, p.State, p.CreatedAt, p.DueAt, p.PostedAt);
+        new(p.Id, p.FromId, p.ToId, p.Amount, p.Memo, p.State, p.CreatedAt, p.DueAt, p.PostedAt, p.SettlementReference, p.Currency);
 }
 
 public sealed class DemoAuthentication(IOptionsMonitor<AuthenticationSchemeOptions> options,

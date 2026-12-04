@@ -1,14 +1,16 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { UserManager } from 'oidc-client-ts'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
 
-type Config = { demo: boolean; authority?: string; clientId?: string; scope?: string }
+type Config = { demo: boolean; authority?: string; clientId?: string; scope?: string; paystackEnabled?: boolean }
 type Member = { id: string; name: string; role: string }
 type ManagedMember = Member & { subject: string; active: boolean }
-type Account = { id: string; name: string; balance: number }
-type Payment = { id: string; fromId: string; toId: string; amount: number; memo: string; state: string; createdAt: string; dueAt?: string; settlementReference?: string }
+type Currency = 'USD' | 'NGN'
+type Account = { id: string; name: string; balance: number; currency: Currency }
+type Payment = { id: string; fromId: string; toId: string; amount: number; memo: string; state: string; createdAt: string; dueAt?: string; settlementReference?: string; currency: Currency }
+type Checkout = { id: string; checkoutUrl?: string; credited: boolean }
 type Day = { day: string; incoming: string; outgoing: string }
 type Notice = { id: number; message: string; paymentId: string; at: string }
 type Audit = { id: number; action: string; targetId: string; actorId?: string; traceId?: string; at: string }
@@ -22,14 +24,14 @@ const personas = [
   ['demo-reviewer', 'Sam Rivera · Reviewer'], ['demo-approver', 'Taylor Brooks · Approver'], ['demo-admin', 'Casey Chen · Admin']
 ]
 const states = ['Posted', 'Scheduled', 'Awaiting review', 'Awaiting approval', 'Rejected', 'Failed']
-function money(value: number | bigint | string) {
-  const cents = BigInt(value)
-  const dollars = new Intl.NumberFormat('en-US').format(cents / 100n)
-  return '$' + dollars + '.' + (cents % 100n).toString().padStart(2, '0')
+function money(value: number | bigint | string, currency: Currency = 'USD') {
+  const units = BigInt(value)
+  const whole = new Intl.NumberFormat('en-US').format(units / 100n)
+  return (currency === 'NGN' ? '₦' : '$') + whole + '.' + (units % 100n).toString().padStart(2, '0')
 }
 
-function parseAmount(value: string) {
-  if (!/^\d+(\.\d{0,2})?$/.test(value)) throw new Error('Enter a USD amount with up to two decimal places.')
+function parseAmount(value: string, currency: Currency = 'USD') {
+  if (!/^\d+(\.\d{0,2})?$/.test(value)) throw new Error('Enter an amount in ' + currency + ' with up to two decimal places.')
   const [whole, fraction = ''] = value.split('.')
   const amount = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'))
   if (amount < 1n || amount > 9000000000000000n) throw new Error('Enter a valid transfer amount.')
@@ -98,13 +100,15 @@ function App() {
     return request(path, { ...init, headers })
   }
   if (!ready || (!config?.demo && !token)) return <main className="signin">
-    <Brand />
-    <h1>{ready ? 'Sign in to LedgerCore' : 'Loading LedgerCore'}</h1>
-    {error && <p role="alert" className="error">{error}</p>}
-    {manager && <button className="primary" onClick={() => void manager.signinRedirect().catch(e => setError(errorText(e)))}>Continue with your organization</button>}
-    {ready && !manager && !error && <p>Configure the organization’s identity provider to continue.</p>}
+    <div className="signin-card">
+      <Brand />
+      <h1>{ready ? 'Sign in to LedgerCore' : 'Loading LedgerCore'}</h1>
+      {error && <p role="alert" className="error">{error}</p>}
+      {manager && <button className="primary" onClick={() => void manager.signinRedirect().catch(e => setError(errorText(e)))}>Continue with your organization</button>}
+      {ready && !manager && !error && <p>Configure your organization’s identity provider to continue</p>}
+    </div>
   </main>
-  return <Workspace key={config?.demo ? persona : token} api={api} demo={!!config?.demo}
+  return <Workspace key={config?.demo ? persona : token} api={api} demo={!!config?.demo} paystackEnabled={!!config?.paystackEnabled}
     sessionControl={config?.demo
       ? <select aria-label="Demo identity" value={persona} onChange={e => { sessionStorage.setItem('ledger-demo', e.target.value); setPersona(e.target.value) }}>
           {personas.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
@@ -114,17 +118,44 @@ function App() {
 }
 
 function Brand() {
-  return <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span><span>Ledger<span className="brand-accent">Core</span></span></div>
+  return <div className="brand"><span className="brand-mark" aria-hidden="true"><i /><i /><i /></span><span>LedgerCore</span></div>
 }
 
-const icons: Record<Page, string> = { Overview: '◫', Accounts: '▤', Transactions: '⇄', Approvals: '✓', Notifications: '◉', Administration: '⚙' }
+const icons = {
+  Overview: 'M3 3h18v18H3z M3 9h18 M10 9v12',
+  Accounts: 'M3 6h18v14H3z M3 10h18 M7 15h4',
+  Transactions: 'M4 8h16 M16 4l4 4-4 4 M20 16H4 M8 12l-4 4 4 4',
+  Approvals: 'M9 12l2 2 4-4 M5 3h14v18H5z',
+  Notifications: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9 M10 21h4',
+  Administration: 'M12 22s7-3 7-9V5l-7-3-7 3v8c0 6 7 9 7 9z M9 12l2 2 4-4',
+  add: 'M12 5v14 M5 12h14',
+  close: 'm6 6 12 12 M18 6 6 18',
+  incoming: 'M18 6 6 18 M6 9v9h9',
+  outgoing: 'M6 18 18 6 M9 6h9v9',
+} satisfies Record<Page | 'add' | 'close' | 'incoming' | 'outgoing', string>
 
-function Workspace({ api, demo, sessionControl, sessionError }: { api: Api; demo: boolean; sessionControl: ReactNode; sessionError: string }) {
+function Icon({ name }: { name: keyof typeof icons }) {
+  return <svg className="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <path d={icons[name]} />
+  </svg>
+}
+
+const pageDescriptions: Record<Page, string> = {
+  Overview: 'Balances, cash flow, and recent payments',
+  Accounts: 'Available balances and account IDs',
+  Transactions: 'Find payments by account, status, or date',
+  Approvals: 'Review payments awaiting a decision',
+  Notifications: 'Updates on your payments',
+  Administration: 'Manage access, funding, and reconciliation',
+}
+
+function Workspace({ api, demo, paystackEnabled, sessionControl, sessionError }: { api: Api; demo: boolean; paystackEnabled: boolean; sessionControl: ReactNode; sessionError: string }) {
   const apiRef = useRef(api)
   const [member, setMember] = useState<Member>()
   const [accounts, setAccounts] = useState<Account[]>([])
   const [page, setPage] = useState<Page>('Overview')
   const [transfer, setTransfer] = useState(false)
+  const [funding, setFunding] = useState(false)
   const [revision, setRevision] = useState(0)
   const [confirmation, setConfirmation] = useState('')
   const [error, setError] = useState('')
@@ -138,27 +169,31 @@ function Workspace({ api, demo, sessionControl, sessionError }: { api: Api; demo
   const pages: Page[] = ['Overview', 'Accounts', 'Transactions', 'Notifications']
   if (member?.role === 'Reviewer' || member?.role === 'Approver') pages.splice(3, 0, 'Approvals')
   if (member?.role === 'Admin') pages.push('Administration')
-  const refresh = () => setRevision(value => value + 1)
+  const refresh = useCallback(() => setRevision(value => value + 1), [])
+  const usdAccounts = accounts.filter(account => account.currency !== 'NGN')
   return <div className="layout">
     <aside className="sidebar">
       <Brand />
       <nav aria-label="Main navigation">
         {pages.map(name => <button key={name} aria-current={page === name ? 'page' : undefined}
-          onClick={() => { setPage(name); setConfirmation('') }}><span aria-hidden="true">{icons[name]}</span>{name}</button>)}
+          onClick={() => { setPage(name); setConfirmation('') }}><Icon name={name} />{name}</button>)}
       </nav>
       <div className="sidebar-footer"><span className="avatar" aria-hidden="true">{member?.name.split(' ').slice(0, 2).map(name => name[0]).join('') || 'LC'}</span>
-        <div><strong>{member?.name || 'LedgerCore'}</strong><small>{demo ? 'Demo workspace' : member?.role}</small></div>
+        <div><strong>{member?.name || 'LedgerCore'}</strong>{member && <small>{member.role}</small>}</div>
       </div>
     </aside>
     <div className="main">
-      <header className="topbar"><span>Banking workspace <span className="crumb">/</span> <strong>{page}</strong></span>{sessionControl}</header>
+      <header className="topbar"><span>{demo ? 'Demo workspace' : 'Banking workspace'}</span>{sessionControl}</header>
       <main className="content">
-        <div className="page-heading"><div><h1>{page}</h1>
-          {page === 'Overview' && member && <p>Welcome, {member.name.split(' ')[0]}. Here’s your account activity.</p>}</div>
-          {!!accounts.length && <button className="primary" onClick={() => setTransfer(true)}>＋ New transfer</button>}
+        <div className="page-heading"><div><h1>{page}</h1><p>{pageDescriptions[page]}</p></div>
+          <div className="row-actions">
+            {paystackEnabled && member?.role === 'Customer' && <button onClick={() => setFunding(true)}>Fund in naira</button>}
+            {!!usdAccounts.length && <button className="primary" onClick={() => setTransfer(true)}><Icon name="add" />New transfer</button>}
+          </div>
         </div>
         {(error || sessionError) && <p role="alert" className="error">{error || sessionError}</p>}
         {confirmation && <p className="success" role="status">{confirmation}</p>}
+        {member?.role === 'Customer' && <FundingReturn api={apiRef.current} credited={refresh} />}
         {!member && !error && <p role="status">Loading workspace…</p>}
         {member && page === 'Overview' && <Overview api={apiRef.current} accounts={accounts} revision={revision} go={setPage} />}
         {member && page === 'Accounts' && <AccountGrid accounts={accounts} />}
@@ -168,7 +203,8 @@ function Workspace({ api, demo, sessionControl, sessionError }: { api: Api; demo
         {member && page === 'Administration' && <Admin api={apiRef.current} />}
       </main>
     </div>
-    {transfer && <Transfer api={apiRef.current} accounts={accounts} demo={demo} close={() => setTransfer(false)}
+    {funding && <NairaFunding api={apiRef.current} close={() => setFunding(false)} />}
+    {transfer && <Transfer api={apiRef.current} accounts={usdAccounts} demo={demo} close={() => setTransfer(false)}
       complete={payment => { setTransfer(false); refresh(); setConfirmation(payment.state + ' · Reference ' + payment.id) }} />}
   </div>
 }
@@ -189,36 +225,131 @@ function DataState({ error }: { error?: string }) {
   return <p role={error ? 'alert' : 'status'} className={error ? 'error' : 'muted'}>{error || 'Loading…'}</p>
 }
 
+function NairaFunding({ api, close }: { api: Api; close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const attempt = useRef<{ id: string; amount: number; email: string } | undefined>(undefined)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  useEffect(() => { dialog.current?.showModal() }, [])
+
+  async function start(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    setPending(true)
+    setError('')
+    try {
+      const amount = parseAmount(String(form.get('amount')).trim(), 'NGN')
+      const email = String(form.get('email')).trim()
+      if (!attempt.current || attempt.current.amount !== amount || attempt.current.email !== email)
+        attempt.current = { id: crypto.randomUUID(), amount, email }
+      const checkout = await api<Checkout>('/paystack/checkouts', { method: 'POST', body: JSON.stringify(attempt.current) })
+      if (!checkout.checkoutUrl) throw new Error('Paystack did not provide a checkout link.')
+      sessionStorage.setItem('ledger-funding-reference', checkout.id.replaceAll('-', ''))
+      location.assign(checkout.checkoutUrl)
+    } catch (e) {
+      setError(errorText(e))
+      setPending(false)
+    }
+  }
+
+  return <dialog className="transfer-dialog" aria-labelledby="funding-title" ref={dialog} onCancel={event => {
+    event.preventDefault()
+    if (!pending) close()
+  }}>
+    <form onSubmit={start}>
+      <div className="section-heading">
+        <h2 id="funding-title">Fund in naira</h2>
+        <button type="button" className="quiet icon-button" aria-label="Close funding" onClick={close} disabled={pending}><Icon name="close" /></button>
+      </div>
+      <div className="form-stack">
+        <p className="muted">Pay with Paystack to add funds to your naira balance</p>
+        <label>Receipt email<input name="email" type="email" autoComplete="email" maxLength={254} required disabled={pending} /></label>
+        <label>Amount (NGN)<input name="amount" inputMode="decimal" placeholder="0.00" required disabled={pending} /></label>
+      </div>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="dialog-actions"><button className="primary" disabled={pending}>{pending ? 'Opening Paystack…' : 'Continue to Paystack'}</button></div>
+    </form>
+  </dialog>
+}
+
+function FundingReturn({ api, credited }: { api: Api; credited: () => void }) {
+  const [reference, setReference] = useState(() => {
+    const value = new URLSearchParams(location.search).get('reference') || sessionStorage.getItem('ledger-funding-reference')
+    return value && /^[a-f0-9]{32}$/i.test(value) ? value : ''
+  })
+  const [attempt, setAttempt] = useState(0)
+  const [result, setResult] = useState<'checking' | 'pending' | 'credited' | 'error'>('checking')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!reference) return
+    let active = true
+    const id = reference.replace(/^(........)(....)(....)(....)(............)$/, '$1-$2-$3-$4-$5')
+    api<Checkout>('/paystack/checkouts/' + id + '/verify', { method: 'POST' })
+      .then(checkout => {
+        if (!active) return
+        if (checkout.credited) {
+          clearFundingReference()
+          setReference('')
+          setResult('credited')
+          credited()
+        } else setResult('pending')
+      })
+      .catch(e => { if (active) { setError(errorText(e)); setResult('error') } })
+    return () => { active = false }
+  }, [api, attempt, credited, reference])
+
+  if (result === 'credited') return <p className="success" role="status">Paystack payment credited to your naira balance</p>
+  if (!reference) return null
+  if (result === 'checking') return <p className="muted" role="status">Checking your Paystack payment…</p>
+  return <div className={result === 'error' ? 'error' : 'panel'}>
+    <p role={result === 'error' ? 'alert' : 'status'}>{result === 'error' ? error : 'Paystack has not confirmed this payment yet'}</p>
+    <div className="row-actions">
+      <button onClick={() => { setResult('checking'); setAttempt(value => value + 1) }}>Check payment</button>
+      <button className="quiet" onClick={() => { clearFundingReference(); setReference('') }}>Dismiss</button>
+    </div>
+  </div>
+}
+
+function clearFundingReference() {
+  sessionStorage.removeItem('ledger-funding-reference')
+  const url = new URL(location.href)
+  url.searchParams.delete('reference')
+  url.searchParams.delete('trxref')
+  history.replaceState(history.state, '', url)
+}
+
 function AccountGrid({ accounts }: { accounts: Account[] }) {
   return accounts.length ? <div className="account-grid">{accounts.map(account => <article className="panel account" key={account.id}>
-    <div className="account-icon" aria-hidden="true">▤</div>
-    <h3>{account.name}</h3><strong>{money(account.balance)}</strong><small>Available balance</small>
-    <button className="quiet account-id" title={account.id} onClick={async e => {
+    <h3>{account.name}</h3><strong>{money(account.balance, account.currency)}</strong><small>Available balance · {account.currency || 'USD'}</small>
+    {account.currency !== 'NGN' && <button className="quiet account-id" title={account.id} onClick={async e => {
       const button = e.currentTarget
       try { await navigator.clipboard.writeText(account.id); button.textContent = 'Copied' }
       catch { button.textContent = account.id }
-    }}>Copy account ID · {account.id.slice(-4)}</button>
-  </article>)}</div> : <div className="panel"><p className="muted">No accounts are assigned to you.</p></div>
+    }}>Copy account ID · {account.id.slice(-4)}</button>}
+  </article>)}</div> : <div className="panel"><p className="empty">No accounts assigned</p></div>
 }
 
 function Overview({ api, accounts, revision, go }: { api: Api; accounts: Account[]; revision: number; go: (page: Page) => void }) {
   const activity = useData<Payment[]>(api, '/payments', revision)
   const report = useData<Day[]>(api, '/report', revision)
-  const total = accounts.reduce((sum, account) => sum + BigInt(account.balance), 0n)
+  const dollars = accounts.filter(account => account.currency !== 'NGN')
+  const naira = accounts.find(account => account.currency === 'NGN')
+  const total = dollars.reduce((sum, account) => sum + BigInt(account.balance), 0n)
   return <>
     <div className="overview-grid">
-      <section className="balance">
-        <div className="balance-pattern" aria-hidden="true" />
+      <section className="panel balance">
         <div className="balance-inner"><span>Total available balance</span><strong>{money(total)}</strong>
-          <small>USD · Across {accounts.length} {accounts.length === 1 ? 'account' : 'accounts'}</small></div>
+          <small>USD · Across {dollars.length} {dollars.length === 1 ? 'account' : 'accounts'}</small>
+          {naira && <div className="section"><span>Naira balance</span><strong>{money(naira.balance, 'NGN')}</strong><small>NGN</small></div>}
+        </div>
         <button onClick={() => go('Accounts')}>View accounts</button>
       </section>
-      <section className="panel chart-panel"><div className="section-heading"><div><h2>Cash flow</h2><p>Last 30 days · UTC</p></div></div>
+      <section className="panel chart-panel"><div className="section-heading"><div><h2>Cash flow</h2><p>Last 30 days · USD · UTC</p></div></div>
         {report.data ? <Chart rows={report.data} /> : <DataState error={report.error} />}
       </section>
     </div>
     <section className="section"><div className="section-heading"><h2>Your accounts</h2><button className="quiet" onClick={() => go('Accounts')}>View all accounts</button></div><AccountGrid accounts={accounts} /></section>
-    <section className="panel section"><div className="section-heading"><div><h2>Recent transactions</h2><p>Latest activity across your accounts</p></div>
+    <section className="panel section"><div className="section-heading"><h2>Recent transactions</h2>
       <button className="quiet" onClick={() => go('Transactions')}>View all transactions</button></div>
       {activity.data ? <PaymentTable rows={activity.data.slice(0, 5)} accounts={accounts} /> : <DataState error={activity.error} />}
     </section>
@@ -232,34 +363,46 @@ function Chart({ rows }: { rows: Day[] }) {
     const iso = current.toISOString().slice(0, 10)
     return rows.find(row => row.day.slice(0, 10) === iso) || { day: iso, incoming: '0', outgoing: '0' }
   })
-  const max = Math.max(1, ...days.flatMap(row => [Number(row.incoming), Number(row.outgoing)]))
+  const peak = Math.max(100, ...days.flatMap(row => [Number(row.incoming), Number(row.outgoing)]))
+  const magnitude = 10 ** Math.floor(Math.log10(peak))
+  const max = Math.ceil(peak / magnitude) * magnitude
+  const chartMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 1 })
+  const chartDate = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
   return <>
     <div className="chart-legend"><span>Incoming</span><span>Outgoing</span></div>
-    <div className="chart" aria-hidden="true">{days.map(row => <div className="bar-group" key={row.day} title={date(row.day) + ' · In ' + money(row.incoming) + ' · Out ' + money(row.outgoing)}>
-      <div className="incoming" style={{ height: Number(row.incoming) / max * 100 + '%' }} /><div className="outgoing" style={{ height: Number(row.outgoing) / max * 100 + '%' }} />
-    </div>)}</div>
-    <div className="axis"><span>{date(days[0].day)}</span><span>{date(days[29].day)}</span></div>
-    <details className="chart-data"><summary>View chart data</summary><table><thead><tr><th>Day</th><th>Incoming</th><th>Outgoing</th></tr></thead>
-      <tbody>{days.map(row => <tr key={row.day}><td>{date(row.day)}</td><td>{money(row.incoming)}</td><td>{money(row.outgoing)}</td></tr>)}</tbody></table>
+    <div className="chart-frame" aria-hidden="true">
+      <div className="chart-scale"><span>{chartMoney.format(max / 100)}</span><span>$0</span><span>−{chartMoney.format(max / 100)}</span></div>
+      <div className="chart">{days.map(row => <div className="bar-group" key={row.day} title={date(row.day) + ' · In ' + money(row.incoming) + ' · Out ' + money(row.outgoing)}>
+        <div className="bar-half"><i className="incoming" style={{ height: Number(row.incoming) / max * 100 + '%' }} /></div>
+        <div className="bar-half"><i className="outgoing" style={{ height: Number(row.outgoing) / max * 100 + '%' }} /></div>
+      </div>)}</div>
+      <div className="axis"><span>{chartDate.format(new Date(days[0].day))}</span><span>{chartDate.format(new Date(days[14].day))}</span><span>{chartDate.format(new Date(days[29].day))}</span></div>
+    </div>
+    <details className="chart-data"><summary>View chart data</summary><div className="table-scroll"><table><thead><tr><th>Day</th><th className="amount">Incoming</th><th className="amount">Outgoing</th></tr></thead>
+      <tbody>{days.map(row => <tr key={row.day}><td>{date(row.day)}</td><td className="amount">{money(row.incoming)}</td><td className="amount">{money(row.outgoing)}</td></tr>)}</tbody></table></div>
     </details>
   </>
 }
 
 function PaymentTable({ rows, accounts, actions }: { rows: Payment[]; accounts: Account[]; actions?: (payment: Payment) => ReactNode }) {
-  if (!rows.length) return <p className="empty">No transactions to display.</p>
+  if (!rows.length) return <p className="empty">No transactions to display</p>
   const owned = new Set(accounts.map(a => a.id))
-  return <div className="table-scroll"><table><thead><tr><th>Transaction</th><th>Date</th><th>Status</th><th className="amount">Amount</th>{actions && <th>Decision</th>}</tr></thead>
-    <tbody>{rows.map(payment => {
+  return <div className="table-scroll"><table className="payment-table" role="table"><thead role="rowgroup"><tr role="row">
+    <th role="columnheader" scope="col">Transaction</th><th role="columnheader" scope="col">Date</th>
+    <th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col" className="amount">Amount</th>
+    {actions && <th role="columnheader" scope="col">Decision</th>}
+    </tr></thead>
+    <tbody role="rowgroup">{rows.map(payment => {
       const outgoing = owned.has(payment.fromId) && !owned.has(payment.toId)
       const incoming = owned.has(payment.toId) && !owned.has(payment.fromId)
-      return <tr key={payment.id}>
-        <td><div className="transaction"><span className="transaction-icon" aria-hidden="true">{incoming ? '↙' : outgoing ? '↗' : '⇄'}</span>
+      return <tr key={payment.id} role="row">
+        <td role="cell"><div className="transaction"><span className="transaction-icon"><Icon name={incoming ? 'incoming' : outgoing ? 'outgoing' : 'Transactions'} /></span>
           <div><strong>{payment.memo || 'Transfer'}</strong><small title={payment.id}>{payment.id.slice(0, 8)} · {accounts.find(a => a.id === (outgoing ? payment.fromId : payment.toId))?.name || 'Payment'}</small>
             {actions && <small>From {payment.fromId}<br />To {payment.toId}{payment.settlementReference && <><br />Settlement {payment.settlementReference}</>}</small>}</div></div></td>
-        <td>{date(payment.createdAt)}{payment.dueAt && <small>Due {date(payment.dueAt)}</small>}</td>
-        <td><span className={'status ' + payment.state.toLowerCase().replaceAll(' ', '-')}>{payment.state}</span></td>
-        <td className={'amount ' + (incoming ? 'positive' : '')}>{incoming ? '+' : outgoing ? '−' : ''}{money(payment.amount)}</td>
-        {actions && <td>{actions(payment)}</td>}
+        <td role="cell">{date(payment.createdAt)}{payment.dueAt && <small>Due {date(payment.dueAt)}</small>}</td>
+        <td role="cell"><span className={'status ' + payment.state.toLowerCase().replaceAll(' ', '-')}>{payment.state}</span></td>
+        <td role="cell" className={'amount ' + (incoming ? 'positive' : '')}>{incoming ? '+' : outgoing ? '−' : ''}{money(payment.amount, payment.currency)}</td>
+        {actions && <td role="cell">{actions(payment)}</td>}
       </tr>
     })}</tbody></table></div>
 }
@@ -320,7 +463,7 @@ function Transfer({ api, accounts, demo, close, complete }: { api: Api; accounts
   }
   return <dialog className="transfer-dialog" ref={dialog} onCancel={e => { e.preventDefault(); if (!pending && !uncertain) close() }}>
     <form onSubmit={submit}><div className="section-heading"><h2>{draft ? 'Review transfer' : 'New transfer'}</h2>
-      <button type="button" className="quiet" onClick={close} disabled={pending || uncertain} aria-label="Close transfer">✕</button></div>
+      <button type="button" className="quiet icon-button" onClick={close} disabled={pending || uncertain} aria-label="Close transfer"><Icon name="close" /></button></div>
       {!draft ? <div className="form-stack">
         <label>From account<select value={fields.fromId} onChange={e => setFields({ ...fields, fromId: e.target.value })}>{accounts.map(a => <option key={a.id} value={a.id}>{a.name} · {money(a.balance)}</option>)}</select></label>
         <label>Destination account ID<input required value={fields.toId} placeholder="Enter account ID" onChange={e => setFields({ ...fields, toId: e.target.value })} /></label>
@@ -365,7 +508,7 @@ function Notifications({ api, revision }: { api: Api; revision: number }) {
   const result = useData<Notice[]>(api, '/notifications', revision + refresh)
   return <section className="panel"><div className="section-heading"><h2>Payment updates</h2><button className="quiet" onClick={() => setRefresh(refresh + 1)}>Refresh</button></div>
     {result.data ? result.data.length ? <ul className="notices">{result.data.map(n => <li key={n.id}><strong>{n.message}</strong><small>{date(n.at)} · {n.paymentId}</small></li>)}</ul>
-      : <p className="empty">No notifications yet.</p> : <DataState error={result.error} />}
+      : <p className="empty">No notifications yet</p> : <DataState error={result.error} />}
   </section>
 }
 
@@ -442,13 +585,13 @@ function Admin({ api }: { api: Api }) {
         setReport(result.report)
       }, 'Reconciliation completed.')}>
         <div className="filters"><label>Start date (UTC)<input type="date" name="start" required /></label><label>Through date (UTC)<input type="date" name="end" required /></label></div>
-        <label>Statement rows (JSON, amount in cents)<textarea name="rows" required rows={5} placeholder='[{"paymentId":"…","amount":1200}]' /></label>
+        <label>Statement rows (JSON, amount in USD cents)<textarea name="rows" required rows={5} placeholder='[{"paymentId":"…","amount":1200}]' /></label>
         <button className="primary" disabled={pending}>Reconcile statement</button>
       </form>
       {report && <ReconciliationResult report={report} />}
       <h3>Previous runs</h3>
       {runs.data ? runs.data.length ? runs.data.map(run => <details key={run.id} className="history"><summary>{new Date(run.at).toLocaleString()} · {run.id.slice(0, 8)}</summary><ReconciliationResult report={JSON.parse(run.report)} /></details>)
-        : <p className="empty">No reconciliation runs yet.</p> : <DataState error={runs.error} />}
+        : <p className="empty">No reconciliation runs yet</p> : <DataState error={runs.error} />}
     </>}
   </section>
 }

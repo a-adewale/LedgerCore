@@ -55,7 +55,8 @@ public sealed class Ledger(LedgerDb db)
         {
             if (cause is PostgresException pg)
                 return pg.SqlState is PostgresErrorCodes.SerializationFailure or PostgresErrorCodes.DeadlockDetected
-                    || pg.ConstraintName is "IX_Payments_ActorId_RequestKey" or "IX_Payments_SettlementReference" or "IX_Members_Subject";
+                    || pg.ConstraintName is "IX_Payments_ActorId_RequestKey" or "IX_Payments_SettlementReference"
+                        or "IX_Members_Subject" or "IX_Accounts_OwnerId_Currency" or "IX_PaystackFundings_MemberId_RequestId";
         }
         return false;
     }
@@ -70,7 +71,8 @@ public sealed class Ledger(LedgerDb db)
 
     public Task<Payment> Create(string subject, string key, PaymentRequest request, CancellationToken ct)
     {
-        if (key.Length is < 1 or > 128 || request.Amount is < 1 or > Maximum ||
+        if (key.Length is < 1 or > 128 || key.StartsWith("paystack:", StringComparison.OrdinalIgnoreCase) ||
+            request.Amount is < 1 or > Maximum ||
             request.FromId == request.ToId || request.Memo?.Length > 200)
             throw new LedgerException(400, "Check the amount, accounts, memo, and idempotency key.");
 
@@ -93,9 +95,9 @@ public sealed class Ledger(LedgerDb db)
 
             var now = DateTimeOffset.UtcNow;
             if (due <= now) throw new LedgerException(400, "Choose a future date for a scheduled payment.");
-            var from = await db.Accounts.SingleOrDefaultAsync(a => a.Id == request.FromId && a.OwnerId == actor.Id, ct);
+            var from = await db.Accounts.SingleOrDefaultAsync(a => a.Id == request.FromId && a.OwnerId == actor.Id && a.Currency == "USD", ct);
             if (from is null) throw new LedgerException(404, "Source account was not found.");
-            if (!await db.Accounts.AnyAsync(a => a.Id == request.ToId && a.OwnerId != null, ct))
+            if (!await db.Accounts.AnyAsync(a => a.Id == request.ToId && a.OwnerId != null && a.Currency == "USD", ct))
                 throw new LedgerException(404, "Destination account was not found.");
 
             var payment = new Payment
@@ -118,6 +120,8 @@ public sealed class Ledger(LedgerDb db)
         if (key.Length is < 1 or > 128 || request.Amount is < 1 or > Maximum ||
             reference is null || reference.Length is < 1 or > 128)
             throw new LedgerException(400, "Check the amount, idempotency key, and external settlement reference.");
+        if (reference.StartsWith("paystack:", StringComparison.OrdinalIgnoreCase))
+            throw new LedgerException(400, "Paystack references are reserved for verified checkout payments.");
 
         return Transaction(async () =>
         {
@@ -131,7 +135,7 @@ public sealed class Ledger(LedgerDb db)
             }
             if (await db.Payments.AnyAsync(p => p.SettlementReference == reference, ct))
                 throw new LedgerException(409, "This external settlement reference has already been recorded.");
-            if (!await db.Accounts.AnyAsync(a => a.Id == request.AccountId && a.OwnerId != null, ct))
+            if (!await db.Accounts.AnyAsync(a => a.Id == request.AccountId && a.OwnerId != null && a.Currency == "USD", ct))
                 throw new LedgerException(404, "Destination account was not found.");
 
             var payment = new Payment
@@ -145,6 +149,28 @@ public sealed class Ledger(LedgerDb db)
             Change(payment, Status.Review, admin.Id);
             return payment;
         }, ct);
+    }
+
+    public async Task CreditPaystack(PaystackFunding funding, CancellationToken ct)
+    {
+        var destination = await db.Accounts.SingleOrDefaultAsync(a => a.OwnerId == funding.MemberId && a.Currency == "NGN", ct);
+        if (destination is null)
+        {
+            destination = new Account { OwnerId = funding.MemberId, Currency = "NGN", Name = "Naira account" };
+            db.Accounts.Add(destination);
+            await db.SaveChangesAsync(ct);
+        }
+        var payment = new Payment
+        {
+            ActorId = funding.MemberId, RequestKey = $"paystack:{funding.Id:N}",
+            FromId = Bootstrap.PaystackClearing, ToId = destination.Id, Amount = funding.Amount,
+            Currency = "NGN", Memo = "Paystack funding", SettlementReference = $"paystack:{funding.Id:N}",
+            CreatedAt = DateTimeOffset.UtcNow, State = Status.Scheduled
+        };
+        db.Payments.Add(payment);
+        Record(funding.MemberId, payment.Id, "Paystack payment verified");
+        await Post(payment, null, ct);
+        funding.PaymentId = payment.Id;
     }
 
     public Task<Payment> Decide(string subject, Guid id, bool approve, CancellationToken ct) => Transaction(async () =>
@@ -182,6 +208,8 @@ public sealed class Ledger(LedgerDb db)
         using var activity = Traces.StartActivity("ledger.post");
         var from = await db.Accounts.SingleAsync(a => a.Id == payment.FromId, ct);
         var to = await db.Accounts.SingleAsync(a => a.Id == payment.ToId, ct);
+        if (from.Currency != payment.Currency || to.Currency != payment.Currency)
+            throw new LedgerException(409, "The payment and both accounts must use the same currency.");
         var minimum = from.OwnerId is null ? -Maximum : 0;
         if (from.Balance - payment.Amount < minimum || to.Balance > Maximum - payment.Amount)
         {

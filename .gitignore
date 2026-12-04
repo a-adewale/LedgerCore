@@ -12,3 +12,4 @@ playwright-report/
 .pgdata/
 .pg-pass
 .qa/
+.env/

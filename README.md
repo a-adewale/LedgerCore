@@ -1,6 +1,6 @@
 # LedgerCore
 
-LedgerCore is a USD banking and payments platform built with ASP.NET Core 10, EF Core, PostgreSQL 17, and React with TypeScript. It supports internal account transfers, external settlement booking, approvals, scheduled payments, reconciliation, and administrative operations.
+buit by toucheCodes
 
 ## Run locally
 

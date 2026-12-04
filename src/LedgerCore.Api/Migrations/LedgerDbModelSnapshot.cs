@@ -31,6 +31,13 @@ namespace LedgerCore.Api.Migrations
                     b.Property<long>("Balance")
                         .HasColumnType("bigint");
 
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)")
+                        .HasDefaultValue("USD");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("text");
@@ -40,10 +47,14 @@ namespace LedgerCore.Api.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("OwnerId");
+                    b.HasIndex("OwnerId", "Currency")
+                        .IsUnique()
+                        .HasFilter("\"Currency\" = 'NGN' AND \"OwnerId\" IS NOT NULL");
 
                     b.ToTable("Accounts", null, t =>
                         {
+                            t.HasCheckConstraint("account_currency", "\"Currency\" IN ('USD', 'NGN')");
+
                             t.HasCheckConstraint("customer_balance", "(\"OwnerId\" IS NULL OR \"Balance\" >= 0) AND \"Balance\" BETWEEN -9000000000000000 AND 9000000000000000");
                         });
                 });
@@ -179,6 +190,13 @@ namespace LedgerCore.Api.Migrations
                     b.Property<DateTimeOffset>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("Currency")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(3)
+                        .HasColumnType("character varying(3)")
+                        .HasDefaultValue("USD");
+
                     b.Property<DateTimeOffset?>("DueAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -233,7 +251,52 @@ namespace LedgerCore.Api.Migrations
 
                     b.ToTable("Payments", null, t =>
                         {
+                            t.HasCheckConstraint("payment_currency", "\"Currency\" IN ('USD', 'NGN')");
+
                             t.HasCheckConstraint("valid_payment", "(\"Amount\" BETWEEN 1 AND 9000000000000000 AND \"FromId\" <> \"ToId\")");
+                        });
+                });
+
+            modelBuilder.Entity("LedgerCore.PaystackFunding", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<long>("Amount")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("CheckoutUrl")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Email")
+                        .IsRequired()
+                        .HasMaxLength(254)
+                        .HasColumnType("character varying(254)");
+
+                    b.Property<bool>("Live")
+                        .HasColumnType("boolean");
+
+                    b.Property<Guid>("MemberId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid?>("PaymentId")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PaymentId")
+                        .IsUnique();
+
+                    b.HasIndex("MemberId", "RequestId")
+                        .IsUnique();
+
+                    b.ToTable("PaystackFundings", t =>
+                        {
+                            t.HasCheckConstraint("paystack_amount", "\"Amount\" BETWEEN 1 AND 9000000000000000");
                         });
                 });
 
@@ -323,6 +386,20 @@ namespace LedgerCore.Api.Migrations
                         .HasForeignKey("ToId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("LedgerCore.PaystackFunding", b =>
+                {
+                    b.HasOne("LedgerCore.Member", null)
+                        .WithMany()
+                        .HasForeignKey("MemberId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("LedgerCore.Payment", null)
+                        .WithOne()
+                        .HasForeignKey("LedgerCore.PaystackFunding", "PaymentId")
+                        .OnDelete(DeleteBehavior.Restrict);
                 });
 
             modelBuilder.Entity("LedgerCore.Payment", b =>

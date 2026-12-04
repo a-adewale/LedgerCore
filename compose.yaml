@@ -20,6 +20,9 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       Demo__Enabled: "true"
       ConnectionStrings__Ledger: "Host=db;Database=ledgercore;Username=ledgercore;Password=ledgercore"
+      Paystack__SecretKey: "${PAYSTACK_SECRET_KEY:-}"
+      Paystack__WebhookSecret: "${PAYSTACK_WEBHOOK_SECRET:-}"
+      Paystack__CallbackUrl: "${PAYSTACK_CALLBACK_URL:-http://localhost:5080/}"
     ports:
       - "127.0.0.1:5080:8080"
     depends_on:

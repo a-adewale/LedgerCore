@@ -9,6 +9,7 @@ public static class Bootstrap
     public static readonly Guid DemoReserve = Guid.Parse("10000000-0000-0000-0000-000000000002");
     public static readonly Guid DemoBeneficiary = Guid.Parse("10000000-0000-0000-0000-000000000003");
     public static readonly Guid SettlementClearing = Guid.Parse("10000000-0000-0000-0000-000000000004");
+    public static readonly Guid PaystackClearing = Guid.Parse("10000000-0000-0000-0000-000000000005");
 
     public static async Task Initialize(LedgerDb db, bool demo, string? bootstrapSubject)
     {
@@ -16,6 +17,8 @@ public static class Bootstrap
         await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(1733846621)");
         if (!await db.Accounts.AnyAsync(a => a.Id == SettlementClearing))
             db.Accounts.Add(new Account { Id = SettlementClearing, Name = "External settlement clearing" });
+        if (!await db.Accounts.AnyAsync(a => a.Id == PaystackClearing))
+            db.Accounts.Add(new Account { Id = PaystackClearing, Name = "Paystack clearing", Currency = "NGN" });
         if (!demo && !string.IsNullOrWhiteSpace(bootstrapSubject) && !await db.Members.AnyAsync(m => m.Role == Roles.Admin))
         {
             var admin = new Member { Subject = bootstrapSubject, Name = "Administrator", Role = Roles.Admin };

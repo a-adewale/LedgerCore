@@ -10,6 +10,8 @@ Docker Compose starts PostgreSQL and the API, serves the built React dashboard, 
 docker compose up --build
 ```
 
+Check that the API can reach PostgreSQL by opening [the health endpoint](http://localhost:5080/health). A ready instance returns `{"status":"ready"}`.
+
 Open [LedgerCore on localhost](http://localhost:5080). The demo identity selector includes a customer, a beneficiary, a reviewer, an approver, and an administrator. Use **New transfer** and **Use demo beneficiary** to try a transfer. A payment of at least $10,000 enters the approval queue. Switch identities to review and then approve it.
 
 For local development with a PostgreSQL database already running, set the API environment variables below and run the API. In a second terminal run `npm ci` and `npm run dev` in `web`. Vite forwards API requests to port 5080.
